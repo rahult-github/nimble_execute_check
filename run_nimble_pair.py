@@ -513,8 +513,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--pair', choices=sorted(PAIR_CONFIGS.keys()), help='Pair preset name.')
     parser.add_argument('--all-pairs', action='store_true', help='Run all supported pair presets for the selected target.')
     parser.add_argument('--target', required=False, help='IDF target for both DUTs (for example: esp32c3).')
-    parser.add_argument('--port-peripheral', required=False, help='UART port for peripheral DUT (for example: /dev/ttyUSB0).')
-    parser.add_argument('--port-central', required=False, help='UART port for central DUT (for example: /dev/ttyUSB1).')
+    parser.add_argument(
+        '--port-peripheral',
+        default='/dev/ttyUSB0',
+        help='UART port for peripheral DUT. Default: /dev/ttyUSB0.',
+    )
+    parser.add_argument(
+        '--port-central',
+        default='/dev/ttyUSB1',
+        help='UART port for central DUT. Default: /dev/ttyUSB1.',
+    )
     parser.add_argument('--baud', type=int, default=115200, help='UART baud for log monitoring. Default: 115200.')
     parser.add_argument('--timeout', type=int, help='Override monitor timeout in seconds.')
     parser.add_argument('--build-root', default='/tmp/nimble_pair_builds', help='Out-of-tree build root path.')
