@@ -33,6 +33,15 @@ def resolve_nimble_dir() -> Path:
 
 NIMBLE_DIR = resolve_nimble_dir()
 DEFAULT_FAIL_REGEX = r'Error:|assert|panic|guru meditation|backtrace|abort\(|traceback'
+# Host conn-update timer used to drop the ACL: status=13 is BLE_HS_ETIMEOUT,
+# "Failed to update connection parameters: 2" is BLE_HS_EALREADY on a stale
+# entry, and reason 534 is local HCI 0x16 from ble_gap_terminate().
+THROUGHPUT_GATT_FAIL_REGEX = (
+    DEFAULT_FAIL_REGEX
+    + r'|connection updated; status=13\b'
+    + r'|disconnect; reason'
+    + r'|Failed to update connection parameters'
+)
 
 
 @dataclass(frozen=True)
@@ -54,6 +63,9 @@ class PairConfig:
     inject_key_count: int = 0
     inject_interval_s: float = 0.3
     inject_start_delay_s: float = 5.0
+    # One full line written to the central UART each time inject_central_trigger matches.
+    inject_central_lines: tuple[str, ...] = ()
+    inject_central_trigger: str = ''
 
 
 PAIR_CONFIGS: dict[str, PairConfig] = {
@@ -206,19 +218,49 @@ PAIR_CONFIGS: dict[str, PairConfig] = {
         inject_start_delay_s=5.0,
         timeout_s=120,
     ),
+    # Do not pass on "Connection established". The conn-update bug fires on
+    # notify after write, ~40 s later, and the example never starts that path
+    # unless the central console is driven. Each "Format for throughput demo"
+    # line is one CLI wait (30 s); send the next command there.
     'throughput_app_gatt': PairConfig(
         peripheral_app='throughput_app/gatt/bleprph_throughput',
         central_app='throughput_app/gatt/blecent_throughput',
-        peripheral_ok=r'connection established; status = 0',
-        central_ok=r'Connection established',
-        timeout_s=120,
+        peripheral_ok='',
+        central_ok='',
+        peripheral_fail=THROUGHPUT_GATT_FAIL_REGEX,
+        central_fail=THROUGHPUT_GATT_FAIL_REGEX,
+        central_steps=(
+            r'Application Read throughput =',
+            r'Application Write throughput = .*failure count = 0',
+            r'Unsubscribed from notifications',
+        ),
+        inject_central_trigger=r'Format for throughput demo::',
+        inject_central_lines=(
+            'throughput read 60 0',
+            'throughput write 60 0',
+            'throughput notify 60 0',
+        ),
+        timeout_s=360,
     ),
     'throughput_app': PairConfig(
         peripheral_app='throughput_app/gatt/bleprph_throughput',
         central_app='throughput_app/gatt/blecent_throughput',
-        peripheral_ok=r'connection established; status = 0',
-        central_ok=r'Connection established',
-        timeout_s=120,
+        peripheral_ok='',
+        central_ok='',
+        peripheral_fail=THROUGHPUT_GATT_FAIL_REGEX,
+        central_fail=THROUGHPUT_GATT_FAIL_REGEX,
+        central_steps=(
+            r'Application Read throughput =',
+            r'Application Write throughput = .*failure count = 0',
+            r'Unsubscribed from notifications',
+        ),
+        inject_central_trigger=r'Format for throughput demo::',
+        inject_central_lines=(
+            'throughput read 60 0',
+            'throughput write 60 0',
+            'throughput notify 60 0',
+        ),
+        timeout_s=360,
     ),
     'throughput_app_l2cap_coc': PairConfig(
         peripheral_app='throughput_app/l2cap_coc/l2cap_coc_prph',
@@ -386,6 +428,8 @@ def monitor_two_ports(
     inject_key_count: int,
     inject_interval_s: float,
     inject_start_delay_s: float,
+    inject_central_lines: tuple[str, ...],
+    inject_central_trigger: str,
     timeout_s: int,
     require_full_window: bool = False,
     min_central_matches: int = 1,
@@ -401,6 +445,8 @@ def monitor_two_ports(
     central_steps_hit = [False] * len(central_steps_re)
     inject_peripheral_bytes = inject_peripheral_keys.encode() if inject_peripheral_keys else b''
     inject_central_bytes = inject_central_keys.encode() if inject_central_keys else b''
+    inject_central_trigger_re = re.compile(inject_central_trigger) if inject_central_trigger else None
+    inject_central_line_idx = 0
     peripheral_hit = peripheral_re is None
     central_hit = central_re is None
     central_match_count = 0
@@ -464,6 +510,16 @@ def monitor_two_ports(
                     if not central_hit:
                         central_hit = True
                         print(f'[match] central regex matched: {central_ok}', flush=True)
+                if (
+                    role == 'central'
+                    and inject_central_trigger_re
+                    and inject_central_line_idx < len(inject_central_lines)
+                    and inject_central_trigger_re.search(line)
+                ):
+                    cmd = inject_central_lines[inject_central_line_idx]
+                    ser_obj.write((cmd + '\r\n').encode())
+                    inject_central_line_idx += 1
+                    print(f'[inject] central_uart <= {cmd!r}', flush=True)
 
             peripheral_steps_ok = all(peripheral_steps_hit) if peripheral_steps_hit else True
             central_steps_ok = all(central_steps_hit) if central_steps_hit else True
@@ -569,6 +625,8 @@ def resolve_pair_cfg(
     int,
     float,
     float,
+    tuple[str, ...],
+    str,
     int,
     bool,
     int,
@@ -588,6 +646,8 @@ def resolve_pair_cfg(
     inject_key_count = cfg.inject_key_count
     inject_interval_s = cfg.inject_interval_s
     inject_start_delay_s = cfg.inject_start_delay_s
+    inject_central_lines = cfg.inject_central_lines
+    inject_central_trigger = cfg.inject_central_trigger
     timeout_s = args.timeout or cfg.timeout_s
 
     peripheral_app = (NIMBLE_DIR / peripheral_rel).resolve()
@@ -610,6 +670,8 @@ def resolve_pair_cfg(
         inject_key_count,
         inject_interval_s,
         inject_start_delay_s,
+        inject_central_lines,
+        inject_central_trigger,
         timeout_s,
         cfg.require_full_window,
         cfg.min_central_matches,
@@ -632,6 +694,8 @@ def run_single_pair(args: argparse.Namespace, pair_name: str) -> None:
         inject_key_count,
         inject_interval_s,
         inject_start_delay_s,
+        inject_central_lines,
+        inject_central_trigger,
         timeout_s,
         require_full_window,
         min_central_matches,
@@ -654,6 +718,8 @@ def run_single_pair(args: argparse.Namespace, pair_name: str) -> None:
         print(f'[inject_key_count] {inject_key_count}')
         print(f'[inject_interval_s] {inject_interval_s}')
         print(f'[inject_start_delay_s] {inject_start_delay_s}')
+    if inject_central_lines:
+        print(f'[inject_central_lines] {len(inject_central_lines)} on {inject_central_trigger!r}')
     print(f'[timeout_s] {timeout_s}')
     if require_full_window:
         print(f'[full_window] enabled')
@@ -681,6 +747,8 @@ def run_single_pair(args: argparse.Namespace, pair_name: str) -> None:
         inject_key_count=inject_key_count,
         inject_interval_s=inject_interval_s,
         inject_start_delay_s=inject_start_delay_s,
+        inject_central_lines=inject_central_lines,
+        inject_central_trigger=inject_central_trigger,
         timeout_s=timeout_s,
         require_full_window=require_full_window,
         min_central_matches=min_central_matches,
