@@ -42,6 +42,9 @@ THROUGHPUT_GATT_FAIL_REGEX = (
     + r'|disconnect; reason'
     + r'|Failed to update connection parameters'
 )
+# reset_on_start and flashing both give a power-on reset (0x1). Any other reset
+# reason in the log means the board crashed, hit a watchdog or browned out.
+UNEXPECTED_RESET_FAIL_REGEX = DEFAULT_FAIL_REGEX + r'|rst:0x(?!1 \()[0-9a-f]+'
 
 
 @dataclass(frozen=True)
@@ -66,7 +69,18 @@ class PairConfig:
     # One full line written to the central UART each time inject_central_trigger matches.
     inject_central_lines: tuple[str, ...] = ()
     inject_central_trigger: str = ''
+    # Extra sdkconfig lines applied on top of the app's own sdkconfig.defaults files.
+    peripheral_sdkconfig: tuple[str, ...] = ()
+    central_sdkconfig: tuple[str, ...] = ()
+    # Reset both boards when monitoring starts, for apps that act only once after boot.
+    reset_on_start: bool = False
 
+
+NIMBLE_HOST_SDKCONFIG = (
+    'CONFIG_BT_ENABLED=y',
+    'CONFIG_BT_BLUEDROID_ENABLED=n',
+    'CONFIG_BT_NIMBLE_ENABLED=y',
+)
 
 PAIR_CONFIGS: dict[str, PairConfig] = {
     'bleprh_blecent': PairConfig(
@@ -269,6 +283,64 @@ PAIR_CONFIGS: dict[str, PairConfig] = {
         central_ok=r'Sending for [0-9]+ s|Cycle complete. Looping back to first PHY',
         timeout_s=120,
     ),
+    # Stay for the full window: light sleep problems show up as a later reset.
+    'power_save': PairConfig(
+        peripheral_app='power_save',
+        central_app='blecent',
+        peripheral_ok=r'connection established; status=0',
+        central_ok=r'Connection established',
+        peripheral_fail=UNEXPECTED_RESET_FAIL_REGEX,
+        central_fail=UNEXPECTED_RESET_FAIL_REGEX,
+        timeout_s=60,
+        require_full_window=True,
+        reset_on_start=True,
+    ),
+    # The coex client only accepts legacy connectable advertising, but bleprph
+    # defaults to extended advertising on chips with the NimBLE controller.
+    'ble_gattc_gatts_coex': PairConfig(
+        peripheral_app='bleprph',
+        central_app='ble_gattc_gatts_coex',
+        peripheral_ok=r'connection established; status=0',
+        central_ok='',
+        peripheral_fail=UNEXPECTED_RESET_FAIL_REGEX,
+        central_fail=UNEXPECTED_RESET_FAIL_REGEX,
+        central_steps=(
+            r'Client connection established; status=0',
+            r'Service discovery complete; status=0',
+            r'Read complete; status=0',
+            # The client writes command 99, category 100. The alert service rejects
+            # that category with ATT error 0x0E, reported as 0x100 + 0x0E = 270.
+            r'Write complete; status=(0|270)\b',
+            r'Subscribe complete; status=0',
+        ),
+        peripheral_sdkconfig=(
+            'CONFIG_EXAMPLE_EXTENDED_ADV=n',
+            'CONFIG_BT_NIMBLE_EXT_ADV=n',
+        ),
+        reset_on_start=True,
+    ),
+    # These apps default to Bluedroid. The host scans once after boot and the
+    # device stops advertising after 180 s, so both boards must start together.
+    'esp_hid': PairConfig(
+        peripheral_app='../esp_hid_device',
+        central_app='../esp_hid_host',
+        peripheral_ok='',
+        central_ok='',
+        peripheral_fail=UNEXPECTED_RESET_FAIL_REGEX,
+        central_fail=UNEXPECTED_RESET_FAIL_REGEX,
+        peripheral_steps=(
+            r'connection established; status=0',
+            r'encryption change event; status=0',
+            r'Send the volume',
+        ),
+        central_steps=(
+            r' OPEN: ',
+            r' INPUT: ',
+        ),
+        peripheral_sdkconfig=NIMBLE_HOST_SDKCONFIG,
+        central_sdkconfig=NIMBLE_HOST_SDKCONFIG,
+        reset_on_start=True,
+    ),
 }
 
 # Canonical order for batch runs. Keep alias-only keys out of this list.
@@ -288,6 +360,9 @@ ALL_PAIR_KEYS: list[str] = [
     'ble_spp',
     'throughput_app_gatt',
     'throughput_app_l2cap_coc',
+    'power_save',
+    'ble_gattc_gatts_coex',
+    'esp_hid',
 ]
 
 SUPPORTED_TARGETS_CACHE: dict[Path, set[str] | None] = {}
@@ -388,13 +463,39 @@ def run_cmd(cmd: list[str]) -> None:
         raise subprocess.CalledProcessError(ret, cmd)
 
 
-def build_and_flash(app_dir: Path, target: str, port: str, build_root: Path, clean_build: bool) -> None:
-    build_dir = build_root / f'{app_dir.name}_{target}'
+def write_extra_sdkconfig(build_dir: Path, lines: tuple[str, ...]) -> Path:
+    extra_path = build_dir / 'sdkconfig.extra'
+    extra_path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    return extra_path
+
+
+def build_and_flash(
+    app_dir: Path,
+    target: str,
+    port: str,
+    build_root: Path,
+    clean_build: bool,
+    pair_name: str,
+    extra_sdkconfig: tuple[str, ...] = (),
+) -> None:
+    # An app built with extra config must not share a build dir with its default build.
+    suffix = f'_{pair_name}' if extra_sdkconfig else ''
+    build_dir = build_root / f'{app_dir.name}_{target}{suffix}'
     build_dir.mkdir(parents=True, exist_ok=True)
     sdkconfig_path = build_dir / 'sdkconfig'
 
     if clean_build:
         run_cmd(['idf.py', '-C', str(app_dir), '-B', str(build_dir), 'fullclean'])
+
+    # Defaults are only read when sdkconfig does not exist. Regenerate it on every
+    # run so that changed sdkconfig.defaults or Kconfig defaults are really tested.
+    sdkconfig_path.unlink(missing_ok=True)
+
+    defaults_args: list[str] = []
+    if extra_sdkconfig:
+        defaults = [app_dir / 'sdkconfig.defaults'] if (app_dir / 'sdkconfig.defaults').is_file() else []
+        defaults.append(write_extra_sdkconfig(build_dir, extra_sdkconfig))
+        defaults_args = [f'-DSDKCONFIG_DEFAULTS={";".join(str(d) for d in defaults)}']
 
     # Keep target-specific sdkconfig out of example dir to avoid mismatch with
     # pre-existing project sdkconfig (for example esp32c3 vs esp32).
@@ -407,10 +508,29 @@ def build_and_flash(app_dir: Path, target: str, port: str, build_root: Path, cle
             str(build_dir),
             f'-DIDF_TARGET={target}',
             f'-DSDKCONFIG={sdkconfig_path}',
+            *defaults_args,
             'build',
         ]
     )
     run_cmd(['idf.py', '-C', str(app_dir), '-B', str(build_dir), '-p', port, 'flash'])
+
+
+def log_after_failure(role: str, ser: serial.Serial, duration_s: float = 2.0) -> None:
+    # Keep the register dump and backtrace that follow the first panic line.
+    end = time.monotonic() + duration_s
+    while time.monotonic() < end:
+        raw = ser.readline()
+        if raw:
+            print(f'[{role}] {raw.decode(errors="ignore").rstrip()}', flush=True)
+
+
+def reset_board(ser: serial.Serial) -> None:
+    # Standard auto-reset circuit: RTS drives EN, DTR drives the boot strapping pin.
+    ser.dtr = False
+    ser.rts = True
+    time.sleep(0.1)
+    ser.reset_input_buffer()
+    ser.rts = False
 
 
 def monitor_two_ports(
@@ -434,6 +554,7 @@ def monitor_two_ports(
     require_full_window: bool = False,
     min_central_matches: int = 1,
     max_central_gap_s: int | None = None,
+    reset_on_start: bool = False,
 ) -> None:
     peripheral_re = re.compile(peripheral_ok) if peripheral_ok else None
     central_re = re.compile(central_ok) if central_ok else None
@@ -459,6 +580,10 @@ def monitor_two_ports(
         serial.Serial(peripheral_port, baudrate=baud, timeout=0.2) as peripheral_ser,
         serial.Serial(central_port, baudrate=baud, timeout=0.2) as central_ser,
     ):
+        if reset_on_start:
+            print('[reset] resetting both boards', flush=True)
+            reset_board(peripheral_ser)
+            reset_board(central_ser)
         while time.monotonic() - start < timeout_s:
             now = time.monotonic()
             if next_inject_ts is not None and now >= next_inject_ts and inject_round < inject_key_count:
@@ -490,6 +615,7 @@ def monitor_two_ports(
                 line = raw.decode(errors='ignore').rstrip()
                 print(f'[{role}] {line}', flush=True)
                 if fail_matcher and fail_matcher.search(line):
+                    log_after_failure(role, ser_obj)
                     raise RuntimeError(f'FAIL: {role} fail-regex matched: {fail_regex}; line={line}')
                 if role == 'peripheral' and peripheral_steps_re:
                     for idx, step_re in enumerate(peripheral_steps_re):
@@ -701,6 +827,7 @@ def run_single_pair(args: argparse.Namespace, pair_name: str) -> None:
         min_central_matches,
         max_central_gap_s,
     ) = resolve_pair_cfg(args, pair_name)
+    cfg = PAIR_CONFIGS[pair_name]
     print(f'[pair] {pair_name}')
     print(f'[peripheral_app] {peripheral_app}')
     print(f'[central_app] {central_app}')
@@ -729,8 +856,24 @@ def run_single_pair(args: argparse.Namespace, pair_name: str) -> None:
     if not args.skip_build_flash:
         build_root = Path(args.build_root).resolve()
         build_root.mkdir(parents=True, exist_ok=True)
-        build_and_flash(peripheral_app, args.target, args.port_peripheral, build_root, args.clean_build)
-        build_and_flash(central_app, args.target, args.port_central, build_root, args.clean_build)
+        build_and_flash(
+            peripheral_app,
+            args.target,
+            args.port_peripheral,
+            build_root,
+            args.clean_build,
+            pair_name,
+            cfg.peripheral_sdkconfig,
+        )
+        build_and_flash(
+            central_app,
+            args.target,
+            args.port_central,
+            build_root,
+            args.clean_build,
+            pair_name,
+            cfg.central_sdkconfig,
+        )
 
     monitor_two_ports(
         peripheral_port=args.port_peripheral,
@@ -753,6 +896,7 @@ def run_single_pair(args: argparse.Namespace, pair_name: str) -> None:
         require_full_window=require_full_window,
         min_central_matches=min_central_matches,
         max_central_gap_s=max_central_gap_s,
+        reset_on_start=cfg.reset_on_start,
     )
 
 
@@ -796,10 +940,13 @@ def main() -> int:
         return 0
 
     selected_pairs = [p for p in ALL_PAIR_KEYS if pair_supported_on_target(p, args.target)]
+    skipped_pairs = [p for p in ALL_PAIR_KEYS if p not in selected_pairs]
     if not selected_pairs:
         raise SystemExit(f'No pairs are supported for target {args.target}.')
 
-    print(f'[all-pairs] target={args.target} total={len(selected_pairs)}')
+    print(f'[all-pairs] target={args.target} total={len(selected_pairs)} skipped={len(skipped_pairs)}')
+    for pair_name in skipped_pairs:
+        print(f'[all-pairs] SKIP {pair_name}: {args.target} not in app README Supported Targets')
     passed: list[str] = []
     failed: list[tuple[str, str]] = []
     for idx, pair_name in enumerate(selected_pairs, start=1):
@@ -808,12 +955,15 @@ def main() -> int:
             run_single_pair(args, pair_name)
             passed.append(pair_name)
             print(f'[all-pairs] PASS {pair_name}')
-        except Exception as e:  # noqa: BLE001
+        except (Exception, SystemExit) as e:  # noqa: BLE001
+            # SystemExit: a missing app dir must not stop the remaining pairs.
             failed.append((pair_name, str(e)))
             print(f'[all-pairs] FAIL {pair_name}: {e}')
 
     print('\n[all-pairs-summary]')
-    print(f'passed={len(passed)} failed={len(failed)}')
+    print(f'passed={len(passed)} failed={len(failed)} skipped={len(skipped_pairs)}')
+    if skipped_pairs:
+        print('skipped_pairs=' + ', '.join(skipped_pairs))
     if passed:
         print('passed_pairs=' + ', '.join(passed))
     if failed:

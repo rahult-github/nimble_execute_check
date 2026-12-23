@@ -70,7 +70,9 @@ python examples/bluetooth/nimble/run_nimble_pair.py \
 Behavior:
 
 - Runs every predefined pair that supports the target.
-- Prints per-pair status and final summary (`passed`, `failed`).
+- Prints per-pair status and final summary (`passed`, `failed`, `skipped`).
+- Lists the pairs that are skipped because the target is not supported.
+- Marks a pair as failed if its app folder is missing, then continues with the next pair.
 - Returns non-zero exit code if any pair fails.
 
 ## 5. Target Filtering Rule (Important)
@@ -145,8 +147,9 @@ Build artifacts are stored out-of-tree under:
 Per app/target build directory pattern:
 
 - `<build_root>/<app_name>_<target>`
+- `<build_root>/<app_name>_<target>_<pair_name>` for apps that a pair builds with extra config
 
-The script also uses a build-local `sdkconfig` in that directory to avoid conflicts with checked-in example `sdkconfig` files.
+The script regenerates a build-local `sdkconfig` in that directory on every run, so changes to `sdkconfig.defaults` or Kconfig defaults take effect. Do not edit that file by hand. Keeping it there also helps to avoid conflicts with checked-in example `sdkconfig` files.
 
 ## 9. Typical Workflows
 
@@ -206,7 +209,21 @@ The following pairs are configured for full-window soak by default:
   - central regex: `\[Periodic Adv Report\]`
   - requires continuing central matches across window (gap limit 10s)
 
-## 11. Troubleshooting
+- `power_save`
+  - timeout: `60s`
+  - fails if either board resets unexpectedly during the window
+
+## 11. Pairs With Special Setup
+
+Both boards are reset when monitoring starts for these pairs:
+
+- `power_save`: `power_save` with `blecent`.
+- `ble_gattc_gatts_coex`: `bleprph` with `ble_gattc_gatts_coex`. `bleprph` is built with extended advertising off, because the coex client only accepts legacy advertising.
+- `esp_hid`: `esp_hid_device` with `esp_hid_host` from `examples/bluetooth`. Both are built with the NimBLE host instead of their default Bluedroid host.
+
+The extra config lines are written to `sdkconfig.extra` in the build directory. The example source folders are not changed.
+
+## 12. Troubleshooting
 
 1. `invalid choice` for `--pair`
 - Run `--list-pairs` and use exact key.
@@ -228,7 +245,7 @@ The following pairs are configured for full-window soak by default:
   - central matches were too sparse, or
   - central matches stalled longer than the configured gap limit.
 
-## 12. Exit Codes
+## 13. Exit Codes
 
 - `0`: success
 - non-zero: build/flash failure, serial/monitor failure, or validation failure
